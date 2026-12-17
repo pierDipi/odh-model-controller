@@ -9,12 +9,16 @@ Flow control is a system that manages request queuing, prioritization, and fairn
 in multi-tenant inference serving environments. It prevents head-of-line blocking,
 provides predictable latency guarantees, and ensures fair resource sharing among tenants.
 
-The AuthPolicy templates inject two key headers that the flow control system uses:
+The AuthPolicy templates inject the following headers:
 
-| Header                            | Purpose                                                   |
-|-----------------------------------|-----------------------------------------------------------|
-| `x-gateway-inference-fairness-id` | Groups requests for fair queuing                          |
-| `x-gateway-inference-objective`   | Determines request priority via InferenceObjective lookup |
+| Header                              | Purpose                                                   |
+|-------------------------------------|-----------------------------------------------------------|
+| `x-llm-d-inference-fairness-id`     | Canonical fairness ID used for fair queuing               |
+| `x-gateway-inference-fairness-id`   | Legacy fairness ID alias                                  |
+| `x-llm-d-inference-objective`       | Canonical objective name                                  |
+| `x-gateway-inference-objective`     | Legacy objective name alias                               |
+| `x-llm-d-inference-priority-class`  | Request priority class (`critical` or `sheddable`)        |
+| `x-request-id`                      | Safe request correlation ID                               |
 
 ## How Flow Control Works
 
@@ -61,13 +65,22 @@ This means:
 ### Requests through Grid
 
 When Grid publishing is configured, the Gateway reconciler preserves incoming
-`x-gateway-inference-fairness-id` and `x-gateway-inference-objective` values only
-for the exact configured Grid service account identity returned by Kubernetes
-TokenReview (`system:serviceaccount:<GRID_NAMESPACE>:<GRID_SERVICE_ACCOUNT>`).
-Each absent header independently falls back to the existing fairness value or
-objective expression, including the Gateway's custom objective annotation.
-Other callers continue to receive the locally computed values. Authentication
-and model authorization remain enforced.
+flow-control headers for two trusted Grid authentication paths:
+
+1. Kubernetes TokenReview, only for the exact configured Grid service account
+   (`system:serviceaccount:<GRID_NAMESPACE>:<GRID_SERVICE_ACCOUNT>`).
+2. The Grid client certificate rule, whose authentication and authorization
+   conditions already bind the request to the configured listener and local site.
+
+The canonical `x-llm-d-*` header is preferred when both it and a legacy
+`x-gateway-*` alias are present. Each absent header independently falls back to
+the local fairness value, objective expression, or `critical` priority class.
+Other TokenReview callers continue to receive the locally computed values.
+Authentication and model authorization remain enforced.
+
+Envoy generates and normalizes `x-request-id` before Authorino evaluates the
+expression. The controller forwards its first comma-separated value only when
+it matches `^[A-Za-z0-9._-]{1,128}$`; malformed values are not trusted.
 
 Grid must forward values established by the caller's trusted entry gateway.
 The destination resolves the forwarded objective name against its own

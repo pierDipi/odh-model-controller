@@ -34,6 +34,7 @@ import (
 	kserveconstants "github.com/kserve/kserve/pkg/constants"
 
 	"github.com/opendatahub-io/odh-model-controller/internal/controller/constants"
+	controllerresources "github.com/opendatahub-io/odh-model-controller/internal/controller/resources"
 	"github.com/opendatahub-io/odh-model-controller/internal/controller/serving/llm/fixture"
 	pkgtest "github.com/opendatahub-io/odh-model-controller/internal/controller/testing"
 	testutils "github.com/opendatahub-io/odh-model-controller/test/utils"
@@ -106,6 +107,17 @@ var _ = Describe("Gateway Controller", func() {
 			Expect(string(overrides["fairness"].Expression)).To(ContainSubstring("request.headers[\"x-gateway-inference-fairness-id\"]"))
 			Expect(string(overrides["objective"].Expression)).To(ContainSubstring("request.headers[\"x-gateway-inference-objective\"]"))
 			Expect(string(overrides["objective"].Expression)).To(ContainSubstring("('custom-objective')"))
+			Expect(string(overrides["priorityClass"].Expression)).To(ContainSubstring("request.headers[\"x-llm-d-inference-priority-class\"]"))
+			Expect(string(overrides["requestId"].Expression)).To(ContainSubstring("request.headers[\"x-request-id\"]"))
+			for header := range map[string]struct{}{
+				"x-llm-d-inference-fairness-id":    {},
+				"x-llm-d-inference-objective":      {},
+				"x-llm-d-inference-priority-class": {},
+				"x-request-id":                     {},
+			} {
+				Expect(policy.Spec.AuthScheme.Response.Success.Headers).To(HaveKey(header))
+			}
+			Expect(policy.Spec.AuthScheme.Response.Success.Headers).NotTo(HaveKey("x-maas-identity-resolution-outcome"))
 			allowGridGatewayNamespaces("another-ingress")
 			Expect(envTest.Get(ctx, client.ObjectKeyFromObject(gateway), gateway)).To(Succeed())
 			gateway.Annotations[constants.AuthPolicyObjectiveExpressionAnnotation] = "'updated-objective'"
@@ -115,7 +127,62 @@ var _ = Describe("Gateway Controller", func() {
 				for _, name := range []string{"fairness", "objective"} {
 					g.Expect(string(policy.Spec.AuthScheme.Authentication["kubernetes-user"].Overrides[name].Expression)).NotTo(ContainSubstring("system:serviceaccount:"))
 				}
+				overrides := policy.Spec.AuthScheme.Authentication["kubernetes-user"].Overrides
+				g.Expect(overrides).NotTo(HaveKey("priorityClass"))
+				g.Expect(overrides).NotTo(HaveKey("requestId"))
+				responseHeaders := policy.Spec.AuthScheme.Response.Success.Headers
+				for _, header := range []string{
+					"x-llm-d-inference-fairness-id",
+					"x-llm-d-inference-objective",
+					"x-llm-d-inference-priority-class",
+					"x-request-id",
+				} {
+					g.Expect(responseHeaders).NotTo(HaveKey(header), header)
+				}
 			}).Should(Succeed())
+		})
+
+		It("accepts a fully configured Grid AuthPolicy through the Kuadrant CRD", func(ctx SpecContext) {
+			gatewayName := pkgtest.GenerateUniqueTestName("grid-resource-validation")
+			loader := controllerresources.NewKServeAuthPolicyTemplateLoader(envTest.Client)
+			desired, err := loader.Load(ctx, controllerresources.AuthPolicyTarget{
+				Kind:      "Gateway",
+				Name:      gatewayName,
+				Namespace: testNs,
+				AuthType:  constants.UserDefined,
+			},
+				controllerresources.WithAudiences([]string{"https://issuer.example.com"}),
+				controllerresources.WithObjectiveExpression("'custom-objective'"),
+				controllerresources.WithGridClientCertificate("grid-system", "grid-client", "site-a", 8443),
+				controllerresources.WithGridFlowControlHeaders("grid-system", "grid-client"),
+			)
+			Expect(err).NotTo(HaveOccurred())
+			expectedAuthScheme := *desired.Spec.AuthScheme.DeepCopy()
+
+			Expect(envTest.Client.Create(ctx, desired)).To(Succeed())
+
+			persisted := &kuadrantv1.AuthPolicy{}
+			Expect(envTest.Client.Get(ctx, types.NamespacedName{
+				Namespace: testNs,
+				Name:      constants.GetAuthPolicyName(gatewayName),
+			}, persisted)).To(Succeed())
+			actual, err := json.Marshal(persisted.Spec.AuthScheme)
+			Expect(err).NotTo(HaveOccurred())
+			expected, err := json.Marshal(expectedAuthScheme)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(actual).To(MatchJSON(expected))
+			Expect(persisted.Spec.AuthScheme.Authentication).To(HaveKey("kubernetes-user"))
+			Expect(persisted.Spec.AuthScheme.Authentication).To(HaveKey("grid-site"))
+			for _, header := range []string{
+				"x-llm-d-inference-fairness-id",
+				"x-llm-d-inference-objective",
+				"x-llm-d-inference-priority-class",
+				"x-request-id",
+			} {
+				Expect(persisted.Spec.AuthScheme.Response.Success.Headers).To(HaveKey(header), header)
+			}
+			Expect(persisted.Spec.AuthScheme.Response.Success.Headers).NotTo(
+				HaveKey("x-maas-identity-resolution-outcome"))
 		})
 
 		It("binds the Grid certificate rules to the listener's port and removes them with the field", func(ctx SpecContext) {
@@ -146,6 +213,24 @@ var _ = Describe("Gateway Controller", func() {
 			}).Should(Succeed())
 			scheme := policy.Spec.AuthScheme
 			Expect(predicates(scheme.Authentication["grid-site"].Conditions)).To(ContainElement("destination.port == 8443"))
+			gridOverrides := scheme.Authentication["grid-site"].Overrides
+			for name, header := range map[string]string{
+				"fairness":      "x-llm-d-inference-fairness-id",
+				"objective":     "x-llm-d-inference-objective",
+				"priorityClass": "x-llm-d-inference-priority-class",
+				"requestId":     "x-request-id",
+			} {
+				Expect(gridOverrides).To(HaveKey(name))
+				Expect(string(gridOverrides[name].Expression)).To(ContainSubstring(header), name)
+			}
+			for header := range map[string]struct{}{
+				"x-llm-d-inference-fairness-id":    {},
+				"x-llm-d-inference-objective":      {},
+				"x-llm-d-inference-priority-class": {},
+				"x-request-id":                     {},
+			} {
+				Expect(scheme.Response.Success.Headers).To(HaveKey(header))
+			}
 			for _, name := range []string{"grid-local-site", "grid-publisher-path-only", "grid-model-access"} {
 				Expect(predicates(scheme.Authorization[name].Conditions)).To(ContainElement("destination.port == 8443"), name)
 			}

@@ -44,6 +44,17 @@ var gridClientCertificateRules = func() *kuadrantv1.AuthSchemeSpec {
 // gridClientCertificatePresent matches a request the Gateway verified a client certificate for.
 const gridClientCertificatePresent = "'x-forwarded-client-cert' in request.headers"
 
+const safeRequestIDPattern = `^[A-Za-z0-9._-]{1,128}$`
+
+// gridFlowControlHeaders maps an identity override to every request header that can
+// carry its value. The canonical llm-d headers are preferred over their legacy aliases.
+var gridFlowControlHeaders = map[string][]string{
+	"fairness":      {"x-llm-d-inference-fairness-id", "x-gateway-inference-fairness-id"},
+	"objective":     {"x-llm-d-inference-objective", "x-gateway-inference-objective"},
+	"priorityClass": {"x-llm-d-inference-priority-class"},
+	"requestId":     {"x-request-id"},
+}
+
 // ObjectOption is a functional option for modifying Kubernetes objects.
 type ObjectOption func(client.Object)
 
@@ -104,9 +115,10 @@ func WithObjectiveExpression(expression string) ObjectOption {
 	}
 }
 
-// WithGridFlowControlHeaders preserves caller flow-control headers only for the
-// configured Grid identity authenticated by Kubernetes TokenReview. Apply after
-// audience and objective options so absent headers retain their configured defaults.
+// WithGridFlowControlHeaders preserves caller flow-control headers for the exact
+// Grid service account authenticated by Kubernetes TokenReview and for the Grid
+// client-certificate rule. Apply after audience, objective, and client-certificate
+// options so absent headers retain their configured defaults.
 func WithGridFlowControlHeaders(namespace, serviceAccount string) ObjectOption {
 	return func(obj client.Object) {
 		ap, ok := obj.(*kuadrantv1.AuthPolicy)
@@ -115,33 +127,108 @@ func WithGridFlowControlHeaders(namespace, serviceAccount string) ObjectOption {
 		}
 		username := "system:serviceaccount:" + namespace + ":" + serviceAccount
 		for key, auth := range ap.Spec.AuthScheme.Authentication {
-			if auth.KubernetesTokenReview == nil {
+			trustedExpression := ""
+			switch {
+			case auth.KubernetesTokenReview != nil:
+				trustedExpression = fmt.Sprintf("auth.identity.user.username == %q", username)
+			case key == "grid-site" && auth.AnonymousAccess != nil:
+				// The grid-site rule is already scoped to a verified local-site certificate.
+				trustedExpression = "true"
+			default:
 				continue
 			}
-			for name, header := range map[string]string{
-				"fairness":  "x-gateway-inference-fairness-id",
-				"objective": "x-gateway-inference-objective",
-			} {
-				override, exists := auth.Overrides[name]
-				if !exists {
-					continue
-				}
+			for name, headers := range gridFlowControlHeaders {
+				override := auth.Overrides[name]
 				fallback := string(override.Expression)
 				if fallback == "" {
 					fallback = string(override.Value.Raw)
 				}
 				if fallback == "" {
+					fallback = gridFlowControlFallback(name)
+				}
+				if fallback == "" && name != "requestId" {
 					continue
 				}
-				override.Expression = authorinov1beta3.CelExpression(fmt.Sprintf(
-					"auth.identity.user.username == %q && %q in request.headers ? request.headers[%q] : (%s)",
-					username, header, header, fallback))
+				value := requestHeaderExpression(headers, fallback)
+				if trustedExpression != "true" {
+					value = fmt.Sprintf("%s ? (%s) : (%s)", trustedExpression, value, fallback)
+				}
+				override.Expression = authorinov1beta3.CelExpression(value)
 				override.Value = k8sruntime.RawExtension{}
 				auth.Overrides[name] = override
 			}
 			ap.Spec.AuthScheme.Authentication[key] = auth
 		}
+		addGridFlowControlResponseHeaders(ap)
 	}
+}
+
+func gridFlowControlFallback(name string) string {
+	switch name {
+	case "priorityClass":
+		return `"critical"`
+	case "requestId":
+		return `""`
+	default:
+		return ""
+	}
+}
+
+func requestHeaderExpression(headers []string, fallback string) string {
+	if len(headers) == 1 && headers[0] == "x-request-id" {
+		return fmt.Sprintf(
+			`"x-request-id" in request.headers && request.headers["x-request-id"].split(",")[0].matches('%s') ? request.headers["x-request-id"].split(",")[0] : %s`,
+			safeRequestIDPattern, fallback)
+	}
+
+	expression := fallback
+	for i := len(headers) - 1; i >= 0; i-- {
+		header := headers[i]
+		expression = fmt.Sprintf("%q in request.headers ? request.headers[%q] : (%s)", header, header, expression)
+	}
+	return expression
+}
+
+func addGridFlowControlResponseHeaders(ap *kuadrantv1.AuthPolicy) {
+	if ap.Spec.AuthScheme.Response == nil {
+		ap.Spec.AuthScheme.Response = &kuadrantv1.MergeableResponseSpec{}
+	}
+	headers := ap.Spec.AuthScheme.Response.Success.Headers
+	if headers == nil {
+		headers = map[string]kuadrantv1.MergeableHeaderSuccessResponseSpec{}
+	}
+	for header, identity := range map[string]string{
+		"x-llm-d-inference-fairness-id":    "auth.identity.fairness",
+		"x-llm-d-inference-objective":      "auth.identity.objective",
+		"x-llm-d-inference-priority-class": "auth.identity.priorityClass",
+		"x-request-id":                     "auth.identity.requestId",
+	} {
+		if _, exists := headers[header]; exists {
+			continue
+		}
+		responseHeader := kuadrantv1.MergeableHeaderSuccessResponseSpec{
+			HeaderSuccessResponseSpec: authorinov1beta3.HeaderSuccessResponseSpec{
+				SuccessResponseSpec: authorinov1beta3.SuccessResponseSpec{
+					CommonEvaluatorSpec: authorinov1beta3.CommonEvaluatorSpec{
+						Priority: 0,
+						Metrics:  false,
+					},
+					AuthResponseMethodSpec: authorinov1beta3.AuthResponseMethodSpec{
+						Plain: &authorinov1beta3.PlainAuthResponseSpec{
+							Expression: authorinov1beta3.CelExpression(identity),
+						},
+					},
+				},
+			},
+		}
+		if header == "x-request-id" {
+			responseHeader.Conditions = []authorinov1beta3.PatternExpressionOrRef{{
+				CelPredicate: authorinov1beta3.CelPredicate{Predicate: `auth.identity.requestId != ""`},
+			}}
+		}
+		headers[header] = responseHeader
+	}
+	ap.Spec.AuthScheme.Response.Success.Headers = headers
 }
 
 // WithGridClientCertificate authorizes the named site's Grid certificate, which the Gateway
@@ -178,15 +265,20 @@ func WithGridClientCertificate(namespace, serviceAccount, siteName string, port 
 			}
 			return expression
 		}
-		header := func(name, fallback string) authorinov1beta3.ValueOrSelector {
-			return authorinov1beta3.ValueOrSelector{Expression: authorinov1beta3.CelExpression(
-				fmt.Sprintf("%q in request.headers ? request.headers[%q] : (%s)", name, name, fallback))}
+		celValue := func(value string) authorinov1beta3.ValueOrSelector {
+			raw, err := json.Marshal(value)
+			if err != nil {
+				return authorinov1beta3.ValueOrSelector{Expression: `""`}
+			}
+			return authorinov1beta3.ValueOrSelector{Value: k8sruntime.RawExtension{Raw: raw}}
 		}
 		rules := gridClientCertificateRules.DeepCopy()
 		site := rules.Authentication["grid-site"]
 		site.Overrides = authorinov1beta3.ExtendedProperties{
-			"fairness":  header("x-gateway-inference-fairness-id", fallback("fairness")),
-			"objective": header("x-gateway-inference-objective", fallback("objective")),
+			"fairness":      authorinov1beta3.ValueOrSelector{Expression: authorinov1beta3.CelExpression(fallback("fairness"))},
+			"objective":     authorinov1beta3.ValueOrSelector{Expression: authorinov1beta3.CelExpression(fallback("objective"))},
+			"priorityClass": celValue("critical"),
+			"requestId":     celValue(""),
 		}
 		rules.Authentication["grid-site"] = site
 		// The mesh appends the element it verified, so the site is read from the end of the

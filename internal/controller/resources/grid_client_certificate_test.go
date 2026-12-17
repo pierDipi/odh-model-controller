@@ -76,7 +76,6 @@ func TestGridClientCertificate(t *testing.T) {
 	}
 
 	t.Run("token rules are unchanged apart from standing aside for a certificate", func(t *testing.T) {
-		require.Equal(t, baseline.Spec.AuthScheme.Response, scheme.Response)
 		for name, rule := range baseline.Spec.AuthScheme.Authorization {
 			got := scheme.Authorization[name]
 			if name == "model-access-path" {
@@ -91,6 +90,22 @@ func TestGridClientCertificate(t *testing.T) {
 			require.Equal(t, false, eval(t, predicate, map[string]string{xfcc: certificate("site-a")}, "/"))
 			require.Equal(t, true, eval(t, predicate, map[string]string{}, "/"))
 		}
+	})
+
+	t.Run("the full Grid header contract is emitted", func(t *testing.T) {
+		headers := scheme.Response.Success.Headers
+		for header, expression := range map[string]string{
+			"x-llm-d-inference-fairness-id":    "auth.identity.fairness",
+			"x-llm-d-inference-objective":      "auth.identity.objective",
+			"x-llm-d-inference-priority-class": "auth.identity.priorityClass",
+			"x-request-id":                     "auth.identity.requestId",
+		} {
+			require.Contains(t, headers, header)
+			require.Equal(t, expression, string(headers[header].Plain.Expression), header)
+		}
+		require.NotContains(t, headers, "x-maas-identity-resolution-outcome")
+		require.Len(t, headers["x-request-id"].Conditions, 1)
+		require.Equal(t, `auth.identity.requestId != ""`, headers["x-request-id"].Conditions[0].Predicate)
 	})
 
 	t.Run("a verified certificate is the identity", func(t *testing.T) {
@@ -196,13 +211,32 @@ func TestGridClientCertificate(t *testing.T) {
 
 	t.Run("flow control defaults match the token identity", func(t *testing.T) {
 		overrides := scheme.Authentication["grid-site"].Overrides
-		for name, tc := range map[string]struct{ header, fallback string }{
-			"fairness":  {"x-gateway-inference-fairness-id", issuer},
-			"objective": {"x-gateway-inference-objective", "grid-system"},
+		for name, expected := range map[string]string{
+			"fairness":      issuer,
+			"objective":     "grid-system",
+			"priorityClass": "critical",
+			"requestId":     "",
 		} {
 			expression := string(overrides[name].Expression)
-			require.Equal(t, tc.fallback, eval(t, expression, map[string]string{}, "/"))
-			require.Equal(t, "tenant-a", eval(t, expression, map[string]string{tc.header: "tenant-a"}, "/"))
+			require.Equal(t, expected, eval(t, expression, map[string]string{}, "/"), name)
+		}
+
+		headers := map[string]string{
+			"x-llm-d-inference-fairness-id":    "tenant-a",
+			"x-gateway-inference-fairness-id":  "legacy-tenant",
+			"x-llm-d-inference-objective":      "premium",
+			"x-gateway-inference-objective":    "legacy-premium",
+			"x-llm-d-inference-priority-class": "sheddable",
+			"x-request-id":                     "request-a,request-b",
+		}
+		for name, expected := range map[string]string{
+			"fairness":      "tenant-a",
+			"objective":     "premium",
+			"priorityClass": "sheddable",
+			"requestId":     "request-a",
+		} {
+			expression := string(overrides[name].Expression)
+			require.Equal(t, expected, eval(t, expression, headers, "/"), name)
 		}
 	})
 
@@ -221,7 +255,7 @@ func TestGridClientCertificate(t *testing.T) {
 			require.NoError(t, err)
 			objective := string(custom.Spec.AuthScheme.Authentication["grid-site"].Overrides["objective"].Expression)
 			require.Equal(t, expected, eval(t, objective, map[string]string{}, "/"), expression)
-			require.Equal(t, "tenant-a", eval(t, objective, map[string]string{"x-gateway-inference-objective": "tenant-a"}, "/"), expression)
+			require.Equal(t, "tenant-a", eval(t, objective, map[string]string{"x-llm-d-inference-objective": "tenant-a"}, "/"), expression)
 		}
 	})
 

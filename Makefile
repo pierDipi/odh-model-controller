@@ -277,11 +277,11 @@ test-e2e-kserve-ocp: e2e-kserve-overlay ## Run KServe e2e tests on OpenShift.
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
-	$(GOLANGCI_LINT) run
+	GOTOOLCHAIN=$(LINT_GOTOOLCHAIN) $(GOLANGCI_LINT) run
 
 .PHONY: lint-fix
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
-	$(GOLANGCI_LINT) run --fix
+	GOTOOLCHAIN=$(LINT_GOTOOLCHAIN) $(GOLANGCI_LINT) run --fix
 
 .PHONY: validate-samples
 validate-samples: kubectl-validate manifests-update ## Validate sample YAMLs against CRD schemas.
@@ -424,6 +424,9 @@ CONTROLLER_TOOLS_VERSION ?= v0.16.4
 ENVTEST_VERSION ?= $(shell go list -m -f '{{ if .Replace }}{{ .Replace.Version }}{{ else }}{{ .Version }}{{ end }}' sigs.k8s.io/controller-runtime | awk -F'[v.]' '{printf "release-%d.%d", $$2, $$3}')
 GOLANGCI_LINT_VERSION ?= v2.11.3
 KUBECTL_VALIDATE_VERSION ?= v0.0.4
+# Keep lint's type checker on the language version declared in go.mod; newer
+# Go toolchains can emit standard-library export data golangci-lint cannot load.
+LINT_GOTOOLCHAIN ?= go$(shell awk '/^go / {print $$2; exit}' go.mod)
 
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
